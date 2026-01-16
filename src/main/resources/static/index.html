@@ -1,0 +1,267 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <title>Smart Transport - Admin</title>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <style>
+        body { font-family: 'Segoe UI', sans-serif; background-color: #eef2f3; margin: 0; padding: 0; }
+        #map { height: 100vh; width: 100%; }
+
+        .dashboard {
+            position: absolute; top: 20px; left: 20px; z-index: 1000;
+            background: rgba(255, 255, 255, 0.95); padding: 20px;
+            border-radius: 12px; box-shadow: 0 4px 15px rgba(0,0,0,0.2); width: 250px;
+        }
+
+        .admin-panel {
+            position: absolute; top: 20px; right: 20px; z-index: 1000;
+            background: rgba(255, 255, 255, 0.95); padding: 20px;
+            border-radius: 12px; box-shadow: 0 4px 15px rgba(0,0,0,0.2); width: 280px;
+            max-height: 80vh; display: flex; flex-direction: column;
+        }
+        .admin-panel h3 { margin-top: 0; color: #2c3e50; border-bottom: 2px solid #eee; padding-bottom: 10px; }
+        .form-group { margin-bottom: 10px; }
+        input { width: 100%; padding: 8px; border: 1px solid #ddd; border-radius: 5px; box-sizing: border-box; }
+
+        .btn-add { width: 100%; padding: 10px; background-color: #27ae60; color: white; border: none; border-radius: 5px; cursor: pointer; font-weight: bold; }
+        .btn-add:hover { background-color: #219150; }
+
+        #parentList {
+            list-style: none; padding: 0; margin-top: 20px;
+            overflow-y: auto; max-height: 200px; border-top: 1px solid #eee;
+        }
+        .parent-item {
+            display: flex; justify-content: space-between; align-items: center;
+            padding: 8px 0; border-bottom: 1px solid #f1f1f1; font-size: 14px;
+        }
+        .btn-delete {
+            background-color: #e74c3c; color: white; border: none; border-radius: 4px;
+            padding: 5px 8px; cursor: pointer; font-size: 12px;
+        }
+
+        .penalty-badge {
+            background-color: #e74c3c; color: white; border-radius: 50%;
+            padding: 2px 6px; font-size: 11px; font-weight: bold; margin-left: 5px;
+        }
+
+        .notification-container {
+            position: fixed; top: 80px; left: 50%; transform: translateX(-50%); z-index: 9999;
+            display: flex; flex-direction: column; gap: 10px; width: 400px;
+        }
+        .toast {
+            background: white; padding: 15px 25px; border-radius: 8px;
+            box-shadow: 0 4px 20px rgba(0,0,0,0.2); font-weight: bold; text-align: center;
+            animation: slideIn 0.5s ease-out; border-left: 5px solid #3498db;
+        }
+        @keyframes slideIn { from { transform: translateY(-100%); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
+
+        .info-value { font-weight: bold; color: #2c3e50; }
+        .time-value { color: #e74c3c; font-weight: bold; font-size: 1.2em; }
+    </style>
+</head>
+<body>
+
+<div class="dashboard">
+    <h3>🚌 Suivi en Direct</h3>
+    <p>Prochain arrêt : <br><span id="next-stop" class="info-value">--</span></p>
+    <p>Arrivée dans : <br><span id="est-time" class="time-value">-- min</span></p>
+    <p>Distance : <span id="dist-val" class="info-value">-- m</span></p>
+</div>
+
+<div class="admin-panel">
+    <h3>🏠 Gestion Familles</h3>
+    <div class="form-group"><input type="text" id="nomFamille" placeholder="Nom (ex: Famille Benani)"></div>
+    <div class="form-group"><input type="number" id="lat" step="0.0001" placeholder="Latitude"></div>
+    <div class="form-group"><input type="number" id="lon" step="0.0001" placeholder="Longitude"></div>
+    <button class="btn-add" onclick="ajouterFamille()">Ajouter</button>
+    <p style="font-size: 11px; color: #aaa; text-align: center;">Clic sur la carte pour remplir GPS</p>
+
+    <h4 style="margin: 10px 0 5px 0; color: #7f8c8d;">📋 Liste (avec pénalités)</h4>
+    <ul id="parentList"></ul>
+</div>
+
+<div id="notification-container" class="notification-container"></div>
+<div id="map"></div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+    var map = L.map('map').setView([34.0050, -6.7950], 15);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png').addTo(map);
+
+    var busIcon = L.icon({ iconUrl: 'https://cdn-icons-png.flaticon.com/512/3448/3448339.png', iconSize: [45, 45], iconAnchor: [22, 22] });
+    var homeIcon = L.icon({ iconUrl: 'https://cdn-icons-png.flaticon.com/512/25/25694.png', iconSize: [30, 30], iconAnchor: [15, 30] });
+    var schoolIcon = L.icon({ iconUrl: 'https://cdn-icons-png.flaticon.com/512/167/167707.png', iconSize: [40, 40], iconAnchor: [20, 40] });
+
+    var busMarker = L.marker([34.0020, -6.7980], {icon: busIcon}).addTo(map);
+    var routeLine = L.polyline([], {color: '#3498db', dashArray: '10, 10'}).addTo(map);
+
+    var circuit = [];
+    var currentTargetIndex = 0;
+    var hasReachedCurrentStop = false;
+    var knownPenaltiesCount = 0;
+    var isFirstLoad = true;
+
+    // 1. CHARGEMENT FAMILLES
+    async function chargerFamilles() {
+        try {
+            let response = await fetch('/api/admin/parents');
+            let parents = await response.json();
+
+            map.eachLayer((layer) => { if (layer instanceof L.Marker && layer !== busMarker) map.removeLayer(layer); });
+            document.getElementById('parentList').innerHTML = "";
+
+            // ON CONSTRUIT LE CIRCUIT DANS L'ORDRE
+            circuit = parents.map(p => ({
+                id: p.id, name: p.nom, lat: p.latitude, lon: p.longitude, icon: homeIcon,
+                penalties: p.nombrePenalites
+            }));
+
+            // IMPORTANT : On ajoute l'école à la fin !
+            circuit.push({ name: "L'École (Retour)", lat: 34.0020, lon: -6.7980, icon: schoolIcon });
+
+            circuit.forEach(stop => {
+                L.marker([stop.lat, stop.lon], {icon: stop.icon}).addTo(map).bindPopup(stop.name);
+
+                if (!stop.name.includes("École")) {
+                    let li = document.createElement('li');
+                    li.className = 'parent-item';
+                    let badgeHtml = stop.penalties > 0 ? `<span class="penalty-badge">${stop.penalties}</span>` : "";
+                    li.innerHTML = `<span>${stop.name} ${badgeHtml}</span><button class="btn-delete" onclick="supprimerParent(${stop.id})">❌</button>`;
+                    document.getElementById('parentList').appendChild(li);
+                }
+            });
+        } catch (e) {}
+    }
+
+    async function ajouterFamille() {
+        let nom = document.getElementById('nomFamille').value;
+        let lat = document.getElementById('lat').value;
+        let lon = document.getElementById('lon').value;
+        if(!nom || !lat) return alert("Remplissez tout !");
+        await fetch('/api/admin/parents', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ nom: nom, latitude: parseFloat(lat), longitude: parseFloat(lon), email: "test@mail.com" })
+        });
+        chargerFamilles();
+    }
+
+    async function supprimerParent(id) {
+        if(confirm("Supprimer ?")) {
+            await fetch('/api/admin/parents/' + id, { method: 'DELETE' });
+            chargerFamilles();
+        }
+    }
+
+    async function checkPenalties() {
+        try {
+            let response = await fetch('/api/penalties');
+            let penalties = await response.json();
+
+            if (isFirstLoad) {
+                knownPenaltiesCount = penalties.length;
+                isFirstLoad = false;
+                return;
+            }
+
+            if (penalties.length > knownPenaltiesCount) {
+                let newP = penalties[penalties.length - 1];
+                let nom = newP.parent ? newP.parent.nom : "Inconnu";
+                showNotification(`🚨 INFRACTION ! ${nom} (+${newP.tempsRetard} min)`, "error");
+                chargerFamilles();
+            }
+            knownPenaltiesCount = penalties.length;
+        } catch (e) {}
+    }
+
+    function showNotification(msg, type) {
+        const container = document.getElementById('notification-container');
+        const toast = document.createElement('div');
+        toast.className = 'toast';
+        if(type === 'error') {
+            toast.style.borderLeft = "5px solid #e74c3c";
+            toast.style.color = "#c0392b";
+        }
+        toast.innerText = msg;
+        container.appendChild(toast);
+        setTimeout(() => toast.remove(), 6000);
+    }
+
+    // 4. UPDATE BUS (Ajusté pour l'école)
+    async function updateBus() {
+        if (circuit.length === 0) return;
+        try {
+            let response = await fetch('/api/bus/live');
+            let data = await response.json();
+
+            if (data.lat && data.lat !== 0) {
+                var busPos = L.latLng(data.lat, data.lon);
+
+                // Cible actuelle
+                var target = circuit[currentTargetIndex];
+                var targetPos = L.latLng(target.lat, target.lon);
+                var distance = map.distance(busPos, targetPos);
+
+                // --- LOGIQUE DE CHANGEMENT D'ÉTAPE ---
+                if (distance < 30) {
+                    // On est arrivé
+                    hasReachedCurrentStop = true;
+
+                    // Si c'est l'école (le dernier de la liste)
+                    if (currentTargetIndex === circuit.length - 1) {
+                        document.getElementById('est-time').innerText = "TERMINUS";
+                        document.getElementById('est-time').style.color = "blue";
+                    } else {
+                        document.getElementById('est-time').innerText = "ARRIVÉ";
+                        document.getElementById('est-time').style.color = "green";
+                    }
+                }
+                else {
+                    // On roule
+                    // Si on s'éloigne (> 50m) et qu'on avait touché le point avant
+                    if (hasReachedCurrentStop && distance > 50) {
+                        // On passe au suivant
+                        currentTargetIndex++;
+
+                        // Si on a fini la liste (on était à l'école), on repart à 0 (Ziani)
+                        // Mais comme le simulateur s'arrête, ça restera sur l'école visuellement
+                        if (currentTargetIndex >= circuit.length) {
+                            currentTargetIndex = 0;
+                        }
+
+                        hasReachedCurrentStop = false;
+                        target = circuit[currentTargetIndex]; // Mise à jour immédiate de la cible
+
+                        // On update la ligne vers la nouvelle cible
+                        targetPos = L.latLng(target.lat, target.lon);
+                    }
+
+                    // Affichage du temps
+                    var tps = Math.ceil(distance / 300);
+                    document.getElementById('est-time').innerText = "~ " + tps + " min";
+                    document.getElementById('est-time').style.color = "#e74c3c";
+                }
+
+                // Mise à jour visuelle
+                busMarker.setLatLng(busPos);
+                routeLine.setLatLngs([busPos, targetPos]);
+
+                // Affichage du nom
+                document.getElementById('next-stop').innerText = target.name;
+                document.getElementById('dist-val').innerText = Math.round(distance) + " m";
+            }
+        } catch (e) {}
+    }
+
+    map.on('click', function(e) {
+        document.getElementById('lat').value = e.latlng.lat.toFixed(4);
+        document.getElementById('lon').value = e.latlng.lng.toFixed(4);
+    });
+
+    chargerFamilles();
+    setInterval(updateBus, 1000);
+    setInterval(checkPenalties, 2000);
+</script>
+</body>
+</html>
